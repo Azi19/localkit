@@ -26,6 +26,7 @@ use App\Petkit\Devices\Concerns\HandlesSurplusControl;
 use App\Petkit\Devices\Configuration\ConfigurationInterface;
 use App\Petkit\DeviceStates;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 
 class Device implements DeviceDefinition, BluetoothProxyInterface
 {
@@ -91,7 +92,15 @@ class Device implements DeviceDefinition, BluetoothProxyInterface
             },
             sprintf('/sys/%s/%s/thing/event/feed_over/post', $this->device->productKey(), $this->device->deviceName()) => function (DeviceModel $device, string $topic, stdClass|null $message) {
                 $this->mergeHistory($message?->params?->event_id ?? null, $message?->params?->content ?? null, DeviceStates::WORKING->value);
-                $this->publishDispenseEvent($device, $message?->params?->content ?? null);
+                $content = json_decode($message?->params?->content ?? '{}', true) ?? [];
+                $eventId = $message?->params?->event_id ?? null;
+                $completedAt = (int) ($content['completed_at'] ?? $content['start_time'] ?? 0);
+                // Replays still update history and receive an ACK, but must not
+                // trigger live automations for old or already reported feedings.
+                if (($completedAt <= 0 || abs(now()->timestamp - $completedAt) <= 900)
+                    && ($eventId === null || Cache::add("dispense_event_{$device->id}_{$eventId}", true, now()->addDay()))) {
+                    $this->publishDispenseEvent($device, $message?->params?->content ?? null);
+                }
 
                 $this->parseState($device, $message);
                 $this->reply($topic, $message);
@@ -144,14 +153,24 @@ class Device implements DeviceDefinition, BluetoothProxyInterface
                 $this->reply($topic, $message);
             },
             sprintf('/sys/%s/%s/thing/event/feed_start/post', $this->device->productKey(), $this->device->deviceName()) => function (DeviceModel $device, string $topic, stdClass|null $message) {
-                $content = json_decode($message?->params?->content, false);
-
-                History::updateOrCreate(['messageId' => $message->params->event_id], [
-                    'pet_id' => null,
-                    'type' => DeviceStates::WORKING->value,
-                    'parameters' => $content,
-                    'device_id' => $device->id
-                ]);
+                $eventId = $message?->params?->event_id ?? null;
+                $content = json_decode($message?->params?->content ?? '{}', true) ?? [];
+                if ($eventId !== null) {
+                    $existing = History::where('messageId', $eventId)->first();
+                    $previous = $existing?->parameters ?? [];
+                    // A replay of feed_start cannot undo a completed feed, nor
+                    // restore a stale working state. It still needs its ACK.
+                    if (isset($previous['completed_at']) || array_key_exists('result', $previous)) {
+                        $this->reply($topic, $message);
+                        return;
+                    }
+                    History::updateOrCreate(['messageId' => $eventId], [
+                        'pet_id' => null,
+                        'type' => DeviceStates::WORKING->value,
+                        'parameters' => [...$previous, ...$content],
+                        'device_id' => $device->id,
+                    ]);
+                }
 
                 $this->parseState($device, $message, DeviceStates::WORKING->value);
                 $this->reply($topic, $message);
@@ -236,13 +255,18 @@ class Device implements DeviceDefinition, BluetoothProxyInterface
                 return;
             }
 
-            History::create([
+            $history = new History([
                 'messageId' => $messageId,
                 'pet_id' => !empty($content['pet_id']) ? $content['pet_id'] : null,
                 'type' => $type,
                 'parameters' => $content,
                 'device_id' => $this->device->id,
             ]);
+            $happenedAt = (int) ($content['start_time'] ?? $content['completed_at'] ?? 0);
+            if ($type === DeviceStates::WORKING->value && $happenedAt > 0) {
+                $history->created_at = Carbon::createFromTimestamp($happenedAt, config('app.timezone'));
+            }
+            $history->save();
 
             return;
         }
