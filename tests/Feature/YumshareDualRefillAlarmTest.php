@@ -18,6 +18,7 @@ class YumshareDualRefillAlarmTest extends TestCase
     {
         $device = new Device();
         $device->device_type = 'd4sh';
+        $device->created_at = now();
         $configuration = $device->definition()->resetConfiguration();
         $configuration['settings']['foodWarn'] = false;
         $configuration['settings']['foodWarnRange'] = ['from' => 480, 'till' => 1200];
